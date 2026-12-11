@@ -79,7 +79,12 @@ import { useMediaSource } from "./player/useMediaSource";
 import { useNextCountdown } from "./player/useNextCountdown";
 import { useOverlay } from "./player/useOverlay";
 import { useSubtitles } from "./player/useSubtitles";
-import { useSlowWait, useTorrentSwarm } from "./player/useWaiting";
+import {
+  fallsBehind,
+  useSlowWait,
+  useTorrentPace,
+  useTorrentSwarm,
+} from "./player/useWaiting";
 import { useWatchProgress } from "./player/useWatchProgress";
 
 export type { Playing } from "./player/shared";
@@ -497,6 +502,23 @@ export function Player({
     playing.torrentEngine,
     probedDuration,
   ]);
+  // On Vela's engine: how fast the torrent really downloads against what the video needs (its
+  // size over its duration). A source slower than the video stops to load again and again, and
+  // the wait says so instead of only "loading"; and what the engine has downloaded ahead of the
+  // player (it keeps going while paused) shows in the seek bar.
+  const pace = useTorrentPace(
+    infoHash,
+    status !== "ended" && !error,
+    playing.torrentEngine,
+  );
+  const videoLength = probedDuration || duration;
+  const needed =
+    playing.fileSize && videoLength > 0
+      ? playing.fileSize / videoLength
+      : undefined;
+  const behind = status === "buffering" && fallsBehind(pace.average, needed);
+  const preloaded =
+    needed && pace.ahead ? Math.max(buffered, time) + pace.ahead / needed : 0;
   const applyProfile = async (profile: TorrentProfile) => {
     setProfileHint(undefined);
     const name = torrentProfiles[profile].label;
@@ -935,7 +957,7 @@ export function Player({
                 {describeTorrent(swarm.stats)}
               </span>
             )}
-            {(slow || starved) && (
+            {(slow || starved || behind) && (
               <div className="player-slow">
                 <p>
                   {starved
@@ -943,7 +965,16 @@ export function Player({
                         unchoked: swarm!.stats.unchoked,
                         peers: swarm!.stats.peers,
                       })
-                    : t("player.slowSource")}
+                    : behind
+                      ? t("player.sourceBehind", {
+                          speed: formatNumber(pace.average! / 1048576, {
+                            maximumFractionDigits: 1,
+                          }),
+                          needed: formatNumber(needed! / 1048576, {
+                            maximumFractionDigits: 1,
+                          }),
+                        })
+                      : t("player.slowSource")}
                 </p>
                 <div>
                   {infoHash && (
@@ -1286,7 +1317,7 @@ export function Player({
               <span
                 className="seek-buffer"
                 style={{
-                  width: `${duration ? Math.min(100, (buffered / duration) * 100) : 0}%`,
+                  width: `${duration ? Math.min(100, (Math.max(buffered, preloaded) / duration) * 100) : 0}%`,
                 }}
               />
               {duration > 0 &&

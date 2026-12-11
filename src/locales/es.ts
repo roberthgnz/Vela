@@ -506,6 +506,7 @@ export const es = {
   "player.swarmHint": "Pares que aceptaron la conexión, de los que han encontrado los trackers y la DHT. Muchos de los anunciados no responden, y Stremio Service mantiene como mucho unas decenas de conexiones a la vez.",
   "player.torrentStarved": "El torrent no está recibiendo datos ({unchoked} de {peers} pares envían). Puede que no tenga fuentes suficientes; prueba otra.",
   "player.slowSource": "La fuente está tardando en responder.",
+  "player.sourceBehind": "Esta fuente baja a {speed} MB/s de media y el vídeo necesita unos {needed} MB/s (más en escenas movidas), así que se para a cargar. Pausa unos minutos para que se adelante (la barra muestra lo que ya está descargado) o elige una fuente más ligera.",
   "player.chooseOtherSource": "Elegir otra fuente",
   "player.tryService": "Probar con Stremio Service",
   "player.profile.suggest": "Este vídeo necesita unos {needed} MB/s y el perfil de torrents «{profile}» de Stremio Service limita la descarga a {limit} MB/s, así que se detendrá a cargar.",

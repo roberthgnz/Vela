@@ -504,6 +504,7 @@ export const en: Record<keyof typeof es, string> = {
   "player.swarmHint": "Peers that accepted the connection, out of those found by the trackers and the DHT. Many of the announced peers don't respond, and Stremio Service keeps a few dozen connections at most.",
   "player.torrentStarved": "The torrent isn't receiving data ({unchoked} of {peers} peers are sending). It may not have enough seeders; try another source.",
   "player.slowSource": "The source is taking a while to respond.",
+  "player.sourceBehind": "This source downloads at {speed} MB/s on average and the video needs about {needed} MB/s (more in busy scenes), so it stops to load. Pause for a few minutes to let it get ahead (the bar shows what is already downloaded) or choose a lighter source.",
   "player.chooseOtherSource": "Choose another source",
   "player.tryService": "Try with Stremio Service",
   "player.profile.suggest": "This video needs about {needed} MB/s and Stremio Service's “{profile}” torrent profile caps downloads at {limit} MB/s, so it will stop to load.",

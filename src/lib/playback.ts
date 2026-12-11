@@ -114,6 +114,7 @@ export async function resolvePlayback(
     const prepared = await prepareVelaTorrent(stream, options.episode);
     url = prepared.url;
     fileName = prepared.fileName;
+    fileSize = prepared.fileSize;
     subtitles = prepared.subtitles;
     note = t("lib.playback.connectingFile", { file: prepared.fileName });
   } else if (torrent) {

@@ -49,6 +49,11 @@ vi.mock("../lib/streamingServer", async (importOriginal) => {
     prepareTorrent: vi.fn(),
   };
 });
+vi.mock("../lib/torrentEngine", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/torrentEngine")>()),
+  velaTorrentStats: vi.fn(() => Promise.reject(new Error("no engine"))),
+  releaseVelaTorrent: vi.fn(),
+}));
 vi.mock("../lib/externalPlayback", () => ({
   playExternally: vi.fn(() => Promise.reject(new Error("no player"))),
   externalPlayerName: () => "",
@@ -84,6 +89,7 @@ import {
   setTorrentProfile,
   torrentProfile,
 } from "../lib/streamingServer";
+import { velaTorrentStats } from "../lib/torrentEngine";
 import { Player, type Playing } from "./Player";
 
 const play = vi.fn(() => Promise.resolve());
@@ -314,6 +320,76 @@ describe("Player", () => {
       vi.mocked(HTMLMediaElement.prototype.load).mock.calls.length,
     ).toBeGreaterThan(loads);
     expect(screen.queryByText(/necesita unos/)).toBeNull();
+  });
+
+  it("on Vela's engine, says when the source downloads slower than the video and shows what is preloaded", async () => {
+    vi.useFakeTimers();
+    try {
+      const hash = "0123456789abcdef0123456789abcdef01234567";
+      const url = `http://127.0.0.1:50000/token/${hash}/0`;
+      const base = movie();
+      const playing: Playing = {
+        ...base,
+        stream: { addonName: "Demo", addonUrl: base.addonUrl, infoHash: hash },
+        url,
+        externalUrl: url,
+        torrentEngine: "vela",
+        // 17 GB in 2 h 50 min: about 1.67 MB/s, and the swarm gives 1.44.
+        fileSize: 17_075_041_158,
+      };
+      let downloaded = 0;
+      let ahead = 0;
+      vi.mocked(velaTorrentStats).mockImplementation(async () => {
+        downloaded += 3 * 1.44e6;
+        return {
+          peers: 4,
+          found: 79,
+          unchoked: 4,
+          speed: 1.44e6,
+          downloaded,
+          searching: false,
+          ahead,
+        };
+      });
+      const { video } = setup(playing);
+      Object.defineProperty(video, "duration", {
+        configurable: true,
+        value: 10_221.856,
+      });
+      fireEvent.durationChange(video);
+      fireEvent.playing(video);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      // Playing: nothing to say yet.
+      expect(screen.queryByText(/Esta fuente baja/)).toBeNull();
+      fireEvent.waiting(video);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10);
+      });
+      expect(
+        screen.getByText(
+          /Esta fuente baja a 1[.,]4 MB\/s de media y el vídeo necesita unos 1[.,]6 MB\/s/,
+        ),
+      ).toBeTruthy();
+      expect(
+        screen.getByRole("button", { name: "Elegir otra fuente" }),
+      ).toBeTruthy();
+      // Paused, the engine goes on: 100 MB ahead is about a minute of this video.
+      ahead = 100_000_000;
+      fireEvent.playing(video);
+      Object.defineProperty(video, "paused", { configurable: true, value: true });
+      fireEvent.pause(video);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      const bar = document.querySelector<HTMLElement>(".seek-buffer")!;
+      const width = parseFloat(bar.style.width);
+      expect(width).toBeGreaterThan(0.55);
+      expect(width).toBeLessThan(0.65);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("reads the chapters of the file only once it plays", () => {
