@@ -1,6 +1,6 @@
 # Matriz de validación del primer sprint
 
-Estado: 5 de noviembre de 2026. Esta matriz convierte los límites de
+Actualizada el 15 de noviembre de 2026. Esta matriz convierte los límites de
 [la integración de Stremio](stremio.md) en comprobaciones repetibles. Una prueba
 de transporte o un componente con colaboradores simulados no acredita que el
 vídeo se vea y se oiga en la aplicación empaquetada.
@@ -91,6 +91,60 @@ registrar los comandos Rust ejecutados y sus resultados.
   mismo error de inicialización. Continúan pendientes la ventana real y la
   cuenta real; no se modificaron datos de una instalación personal.
 
+### Tercer bloque: guía de primer arranque
+
+- Se confirmó el estado tras el reinicio de T3: los cambios y las diez pruebas
+  de integración estaban guardados y no había procesos de pruebas anteriores
+  en marcha. Se conservaron el rediseño y la preparación de Vela 1.4.0 que se
+  incorporaron entretanto al repositorio.
+- `pnpm test`: **479 pruebas correctas en 60 archivos**, sin omitidas, sobre el
+  estado actual del repositorio. La guía aporta 23 casos de persistencia,
+  16 de interfaz, 10 de integración con App y 4 del cambio de idioma con
+  escrituras pendientes. Las vistas/reproductores y servicios de los tests de
+  integración están simulados; no se atribuye decodificación real a esos casos.
+- `pnpm build`: correcto. Se conserva la advertencia de chunks de más de
+  500 kB. También compiló una aplicación Tauri de depuración, sin instalador,
+  con un identificador propio de validación.
+- La detección de instalación nueva se ejecuta después de cargar SQLite y
+  antes de importar App. Una instalación existente no recibe la guía al
+  actualizar. Se conservan el paso, la pausa y la omisión; Ajustes › Acerca de
+  permite retomarla. Los accesos a addons/cuenta reutilizan sus pantallas y
+  pausan la guía. No se instala un addon ni se vincula una cuenta automáticamente.
+- La demo usa el tráiler de Big Buck Bunny de Open Cinema en el reproductor
+  normal. Abrir o preparar el reproductor no marca un inicio: se espera su
+  callback. Después el usuario debe confirmar imagen y sonido. Terminar sin
+  probar o sin confirmar ambos conserva la prueba sin verificar.
+- Una regresión reprodujo una preparación que se abría después de cambiar
+  de perfil. Ahora ese cambio invalida la preparación y limpia su pantalla;
+  los fallos tardíos tampoco escriben historial de fuentes en el perfil nuevo.
+  Cambiar idioma no recarga la ventana si quedan errores o cambios sin guardar.
+- Las copias de una instalación que aún no tiene preferencias materializan
+  la biblioteca vacía implícita únicamente dentro de la copia. Se comprobaron
+  copia manual/diaria, restauración y fallo al completar el archivo. No se
+  modifica la base viva ni se ocultan preferencias v1: las copias que solo
+  tengan v1 siguen fuera de la restauración compatible actual.
+- Rust: la suite completa repetida el 15 de noviembre pasó **72 pruebas y
+  dejó 3 ignoradas** (7,21 s); formato y Clippy sin avisos. Una ejecución
+  anterior simultánea con la suite frontend había
+  fallado por cuerpo vacío del primer episodio en la temporada TCP. Después
+  pasaron una repetición focal, una suite completa en solitario y, al retomar
+  la investigación cancelada, otras tres focales (7,08 / 2,08 / 2,07 s; las dos
+  últimas con `--offline`). La causa del fallo original **no está demostrada**;
+  no se modificó el motor ni se amplió el timeout para ocultarlo. El helper
+  `fetch()` del test no distingue actualmente timeout, EOF y error de lectura
+  en ese caso, por lo que sigue siendo una limitación del diagnóstico.
+- Comprobación nativa parcial del 15 de noviembre: el helper volvió a
+  responder. Se abrió una compilación con identificador
+  `com.vela.onboardingcheck`, perfil WebView2 separado y sin datos de cuenta ni
+  biblioteca personal. El árbol de accesibilidad mostró la pantalla inicial,
+  idioma, pasos, «Continue» y «Not now». Un aviso de Windows Firewall impidió
+  continuar; no se actuó sobre él. Se cerró el proceso de prueba, se restauró
+  el registro original de `vela://` y se trasladaron los datos de ese
+  identificador al fixture del workspace. No se verificaron imagen, sonido
+  ni la vinculación de cuenta en esta ejecución. Cambiar solo `APPDATA` no
+  redirigió la carpeta conocida de Windows: el aislamiento de SQLite lo dio
+  el identificador propio, no esa variable.
+
 ## Casos y criterios de aceptación
 
 `P0` bloquea la salida del sprint si falla. `P1` debe quedar verificado o
@@ -118,6 +172,8 @@ repetición sobre el ejecutable candidato.
 | DATA-01 | P0 | Recuperación desde Ajustes | Rust: copia previa, validación y reemplazo atómico; frontend: drenaje de escrituras antiguas, confirmación, errores y guard infantil | En entorno de pruebas, crear una copia con perfiles y progreso, cambiar los datos, restaurar y comprobarlos tras recargar. Restaurar también el respaldo previo para deshacer. Una copia dañada no reemplaza datos. La cuenta queda desvinculada hasta volver a enlazarla. |
 | DATA-02 | P0 | Importar exportación JSON | Parser y combinación por timestamps, idempotencia, copia previa, confirmación, errores, PIN y cambio de perfil durante la copia | Exportar en un perfil de pruebas, avanzar un episodio, importar y comprobar que no retrocede. Probar archivo dañado y fallo de copia; no cambian la biblioteca. Recuperar el respaldo previo para deshacer. |
 | ADDON-01 | P1 | Diagnóstico y reintento | Servicio con transporte simulado y componente: éxito, fallo, identidad cambiada, eliminación/reinstalación y addons locales | Probar un addon local de validación disponible y caído, repetir comprobación y verificar la fecha. Confirmar que «manifiesto correcto» no se confunde con fuentes disponibles. |
+| START-01 | P0 | Primer arranque y actualización | Detección antes de importar App; persistencia de omisión/pausa/paso; UI y navegación simuladas; pantalla inicial observada en Tauri | En un entorno de pruebas, completar y omitir la guía, reiniciar entre pasos y abrirla desde Ajustes. Una actualización con biblioteca existente no debe mostrarla automáticamente. |
+| START-02 | P0 | Prueba de reproducción guiada | Inicio/fallo/cancelación del reproductor y cambio de perfil simulados; confirmación manual independiente de imagen y sonido | Reproducir el tráiler en Windows, cerrar y retomar la guía. Confirmar ambos solo si realmente se ven/oyen; sin red debe poder terminar sin verificar o reintentar. |
 
 ## Repetir las comprobaciones automáticas
 

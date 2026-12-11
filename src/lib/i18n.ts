@@ -1,6 +1,6 @@
 import { en } from "../locales/en";
 import { es } from "../locales/es";
-import { flushStorage, storage } from "./storage";
+import { flushStorage, getStorageStatus, storage } from "./storage";
 
 /**
  * The interface language. Spanish (`es.ts`) is the source; `en.ts` has the same keys, which `tsc`
@@ -70,6 +70,9 @@ export function languageSetting(): LanguageSetting {
 export async function setLanguage(value: LanguageSetting): Promise<void> {
   storage.setItem(LANGUAGE_KEY, value);
   await flushStorage();
+  const status = getStorageStatus();
+  if (status.error || status.pending || status.restoring)
+    throw new Error(status.error ? t("app.storageWriteError", { error: status.error }) : t("app.storageError"));
   location.reload();
 }
 

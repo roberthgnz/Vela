@@ -55,6 +55,7 @@ import { CatalogSettings } from "./CatalogSettings";
 import { TmdbCatalogsRow } from "./TmdbCatalogsRow";
 import { StorageSettings } from "./StorageSettings";
 import { LibraryImport } from "./LibraryImport";
+import { GettingStartedSettings } from "./GettingStarted";
 import { parseKeywords, sourceKeywords, useSourceKeywords } from "../lib/sourceKeywords";
 import { compareText, formatDateTime, languageSetting, plural, setLanguage, t, type LanguageSetting } from "../lib/i18n";
 
@@ -576,6 +577,7 @@ export function SettingsView({ notify }: { notify: (message: string) => void }) 
             <h2 id="settings-about-title">{t("settings.section.about")}</h2>
             <div className="settings-card">
               <Row label={`Vela ${__APP_VERSION__}`} description={t("settings.about.description")} />
+              <GettingStartedSettings />
               {updates.supported() && <UpdateRows />}
               {native && <DiagnosticsRows notify={notify} />}
               {native && <DesktopRows notify={notify} />}

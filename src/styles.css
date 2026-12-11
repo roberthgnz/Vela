@@ -11,6 +11,7 @@
 @import "./styles/feedback.css"; /* Loading, skeletons, empty and error states, toasts */
 @import "./styles/menus.css"; /* Context menus */
 @import "./styles/dialogs.css"; /* Dialogs */
+@import "./styles/onboarding.css"; /* Optional first-run guide */
 @import "./styles/cards.css"; /* Artwork and media cards */
 @import "./styles/grids.css"; /* Poster grids and shelves */
 @import "./styles/home.css"; /* Home: billboard, recommendations, cold start */

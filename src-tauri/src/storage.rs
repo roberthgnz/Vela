@@ -19,6 +19,7 @@ const BACKUPS: &str = "backups";
 const KEEP: usize = 7;
 const BACKUP_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 const PREFERENCES: &str = "vela.preferences.v2";
+const LEGACY_PREFERENCES: &str = "vela.preferences.v1";
 const PROFILES: &str = "vela.profiles.v1";
 const ACCOUNT: &str = "vela.account.v1";
 
@@ -314,6 +315,35 @@ impl Storage {
             target = dir.join(backup_name(now() + Duration::from_secs(attempt)));
         }
         connection.execute("VACUUM INTO ?1", [target.to_string_lossy().into_owned()])?;
+        // A new installation can have only guide/language/profile keys until its first
+        // preference change. Materialize its implicit empty library in the copy, not the live
+        // database, so it passes restore validation and cannot trigger an old WebView migration.
+        // Never mask legacy v1 preferences with an empty v2 library.
+        let completed = Connection::open_with_flags(
+            &target,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .and_then(|copy| {
+            copy.execute(
+                "INSERT INTO kv (key, value, updated_at)
+                 SELECT ?1, ?2, ?3 WHERE NOT EXISTS (
+                    SELECT 1 FROM kv WHERE key IN (?1, ?4)
+                 )",
+                params![
+                    PREFERENCES,
+                    r#"{"version":2,"library":{}}"#,
+                    now().as_millis() as i64,
+                    LEGACY_PREFERENCES,
+                ],
+            )
+            .map(|_| ())
+        });
+        if let Err(error) = completed {
+            // This path was created above. Do not leave an incomplete copy listed as usable or
+            // prune older backups when completing the new one fails.
+            let _ = std::fs::remove_file(&target);
+            return Err(error);
+        }
         self.prune(&target, selected);
         Ok(target)
     }
@@ -685,6 +715,106 @@ mod tests {
     }
 
     #[test]
+    fn first_run_copies_restore_implicit_defaults_without_changing_the_live_database() {
+        for daily in [false, true] {
+            let dir = TestDir(temp());
+            let storage = Storage::open(&dir.0).unwrap();
+            storage.write(&[
+                change("vela.onboarding.v1", Some(r#"{"version":1,"status":"paused","step":"sources","demo":"untried"}"#)),
+                change("vela.ui.language", Some("es")),
+                change(PROFILES, Some(r##"{"profiles":[{"id":"main","name":"First profile","color":"#d6ef91"}]}"##)),
+            ]).unwrap();
+            let original = storage.load().unwrap();
+            let selected = if daily {
+                storage.backup_if_due().unwrap().unwrap()
+            } else {
+                storage.backup().unwrap()
+            };
+            assert_eq!(storage.load().unwrap(), original);
+            assert_eq!(
+                storage.backup_preview(name(&selected)).unwrap(),
+                BackupPreview {
+                    name: name(&selected).to_owned(),
+                    keys: 4,
+                    profiles: 1,
+                    library_items: 0,
+                }
+            );
+            // Later activity must not reappear when restoring this empty first-run snapshot.
+            populate(&storage, "Played after the copy");
+            storage
+                .write(&[change(
+                    LEGACY_PREFERENCES,
+                    Some(&preferences("Old legacy data")),
+                )])
+                .unwrap();
+            storage.restore(name(&selected)).unwrap();
+            let restored = storage.load().unwrap();
+            for entry in original {
+                assert!(restored.contains(&entry));
+            }
+            assert!(restored.iter().any(|entry| {
+                entry.key == PREFERENCES && entry.value == r#"{"version":2,"library":{}}"#
+            }));
+            assert!(!restored.iter().any(|entry| entry.key == LEGACY_PREFERENCES));
+            assert!(!restored.iter().any(|entry| entry.key == ACCOUNT));
+            assert_eq!(restored.len(), 4);
+        }
+    }
+
+    #[test]
+    fn completing_a_backup_never_hides_legacy_preferences_with_empty_defaults() {
+        let dir = TestDir(temp());
+        let storage = Storage::open(&dir.0).unwrap();
+        let mut legacy: serde_json::Value =
+            serde_json::from_str(&preferences("Legacy title")).unwrap();
+        legacy["version"] = serde_json::json!(1);
+        let legacy = legacy.to_string();
+        storage
+            .write(&[change(LEGACY_PREFERENCES, Some(&legacy))])
+            .unwrap();
+        let original = storage.load().unwrap();
+        let selected = storage.backup().unwrap();
+        assert_eq!(storage.load().unwrap(), original);
+        let copy =
+            Connection::open_with_flags(&selected, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let retained: String = copy
+            .query_row(
+                "SELECT value FROM kv WHERE key = ?1",
+                [LEGACY_PREFERENCES],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retained, legacy);
+        let v2: bool = copy
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM kv WHERE key = ?1)",
+                [PREFERENCES],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!v2);
+        // This change does not extend restore support to legacy-only snapshots.
+        assert!(storage.backup_preview(name(&selected)).is_err());
+    }
+
+    #[test]
+    fn a_failed_backup_completion_returns_an_error_without_retaining_a_partial_copy() {
+        let dir = TestDir(temp());
+        let storage = Storage::open(&dir.0).unwrap();
+        storage
+            .write(&[change("vela.ui.language", Some("es"))])
+            .unwrap();
+        storage.connection().execute_batch(
+            "CREATE TRIGGER reject_defaults BEFORE INSERT ON kv BEGIN SELECT RAISE(ABORT, 'simulated backup completion failure'); END;"
+        ).unwrap();
+        let original = storage.load().unwrap();
+        assert!(storage.backup().is_err());
+        assert!(storage.backups().is_empty());
+        assert_eq!(storage.load().unwrap(), original);
+    }
+
+    #[test]
     fn invalid_names_and_non_regular_files_cannot_be_restored() {
         let dir = TestDir(temp());
         let storage = Storage::open(&dir.0).unwrap();
@@ -759,8 +889,17 @@ mod tests {
             let source_dir = TestDir(temp());
             let source = Storage::open(&source_dir.0).unwrap();
             populate(&source, "Invalid");
+            let remove_preferences = invalid.key == PREFERENCES && invalid.value.is_none();
             source.write(&[invalid]).unwrap();
             let source_backup = source.backup().unwrap();
+            if remove_preferences {
+                // Own empty copies now materialize defaults. Simulate corruption of a finished
+                // copy to keep verifying that an externally missing preferences row is rejected.
+                Connection::open(&source_backup)
+                    .unwrap()
+                    .execute("DELETE FROM kv WHERE key = ?1", [PREFERENCES])
+                    .unwrap();
+            }
             std::fs::create_dir_all(storage.backups_dir()).unwrap();
             let selected = storage.backups_dir().join(format!("vela-2020010{}-000000.db", index + 1));
             std::fs::copy(source_backup, &selected).unwrap();

@@ -57,6 +57,7 @@ Las capturas usan los tráileres de Blender Foundation incluidos en Vela (CC BY 
 
 ## Funciones
 
+- Guía opcional de primer inicio: idioma, nombre del perfil, acceso a addons o cuenta y prueba de un tráiler. Se abre automáticamente solo en instalaciones nuevas; se puede omitir y retomar desde Ajustes › Acerca de. La comprobación de imagen y sonido requiere iniciar la reproducción y confirmarlos por separado.
 - Catálogos y búsqueda de Cinemeta y de los addons instalados; detalles, temporadas y episodios.
 - Información en el idioma elegido (español por defecto): Cinemeta solo ofrece inglés, así que con una clave gratuita de TMDB Vela traduce títulos, sinopsis, géneros y episodios del detalle y del reproductor.
 - Instalación, activación, desactivación y eliminación de addons por URL de manifiesto.

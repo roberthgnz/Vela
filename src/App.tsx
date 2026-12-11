@@ -61,6 +61,9 @@ import { sourceHistory } from "./lib/sourceHistory";
 import { useStorageProblem } from "./lib/storage";
 import { updates } from "./lib/updates";
 import { t } from "./lib/i18n";
+import { onboarding, useOnboarding } from "./lib/onboarding";
+import { OPEN_CINEMA_URL, openCinemaFilms, openCinemaManifest, openCinemaStreams } from "./lib/open-cinema";
+import { GettingStarted, GettingStartedResume } from "./components/GettingStarted";
 
 const primary = [
   { id: "home", label: t("nav.home"), icon: Home, shortcut: "Ctrl 1" },
@@ -89,6 +92,7 @@ export default function App() {
   // Not the whole status: it changes on every write, and the app would re-render each time.
   const storageStatus = useStorageProblem();
   const accountState = useAccount();
+  const guide = useOnboarding();
   const nav = useNavigation();
   const menu = useMenu();
   const pinGate = usePinGate((message) => notify(message, "error"));
@@ -180,6 +184,7 @@ export default function App() {
     mode: PlayMode,
     episode?: Episode,
     token = ++preparation.current,
+    guidedDemo = false,
   ) => {
     if (stream.externalUrl || stream.ytId) {
       setPreparing(null);
@@ -201,8 +206,8 @@ export default function App() {
         external: mode === "external" || embedded,
       });
     } catch (error) {
-      sourceHistory.mark(meta.type, meta.id, videoId, stream, "failed", errorMessage(error));
       if (token !== preparation.current) return;
+      sourceHistory.mark(meta.type, meta.id, videoId, stream, "failed", errorMessage(error));
       setPreparing(null);
       throw error;
     }
@@ -254,6 +259,7 @@ export default function App() {
       note: target.note,
       episode,
       resume,
+      guidedDemo,
     });
   };
 
@@ -373,6 +379,7 @@ export default function App() {
 
   // vela:// and stremio:// links open the install dialog with the manifest filled in.
   useLinks((url) => {
+    if (onboarding.getSnapshot().status === "active") onboarding.pause();
     section("addons");
     setInstallRequest((value) => ({ id: value.id + 1, url }));
   });
@@ -410,11 +417,42 @@ export default function App() {
     section("settings");
     requestAnimationFrame(() => document.getElementById(`settings-${part}`)?.scrollIntoView());
   };
+  const pauseGuide = () => {
+    if (onboarding.getSnapshot().status === "active") onboarding.pause();
+  };
+  const playDemo = async () => {
+    pauseGuide();
+    const meta = openCinemaFilms[0];
+    const stream: ResolvedStream = {
+      ...openCinemaStreams(meta.id)[0],
+      addonName: openCinemaManifest.name,
+      addonUrl: OPEN_CINEMA_URL,
+    };
+    try {
+      // A built-in trailer needs no installed stream provider. Keep the normal player,
+      // cancellation, codec choices and progress handling instead of a second video element.
+      await startPlayback(meta, OPEN_CINEMA_URL, meta.id, stream, "internal", undefined, undefined, true);
+    } catch {
+      onboarding.demoFailed();
+      onboarding.resume();
+    }
+  };
+  const playerStarted = (current: Playing) => {
+    sourceHistory.mark(current.meta.type, current.meta.id, current.videoId, current.stream, "played");
+    if (current.guidedDemo) onboarding.demoStarted();
+  };
+  const playerFailed = (current: Playing, message: string) => {
+    sourceHistory.mark(current.meta.type, current.meta.id, current.videoId, current.stream, "failed", message);
+    if (current.guidedDemo) onboarding.demoFailed();
+  };
   // Another profile means another library: start a fresh history and synchronize if it owns the account.
   const shownProfile = useRef(profileState.active);
   useEffect(() => {
     if (shownProfile.current === profileState.active) return;
     shownProfile.current = profileState.active;
+    // A pending source still belongs to the previous profile, just like an open player.
+    preparation.current++;
+    setPreparing(null);
     setPlaying(null);
     scrolls.current.clear();
     focused.current.clear();
@@ -614,6 +652,7 @@ export default function App() {
       </aside>
       <RouteStateProvider value={routeState}>
       <main id="main" className="content" ref={content} tabIndex={-1}>
+        {guide.status === "paused" && profileState.chosen && <GettingStartedResume />}
         {(preferencesStore.getPersistenceError() || storageStatus.error) && (
           <div className="banner">
             <ErrorState
@@ -714,10 +753,8 @@ export default function App() {
               key={`mpv|${playing.videoId}|${playing.externalUrl}`}
               playing={playing}
               onNext={(episode) => void playNext(playing, episode)}
-              onStarted={() => sourceHistory.mark(playing.meta.type, playing.meta.id, playing.videoId, playing.stream, "played")}
-              onFailed={(message) =>
-                sourceHistory.mark(playing.meta.type, playing.meta.id, playing.videoId, playing.stream, "failed", message)
-              }
+              onStarted={() => playerStarted(playing)}
+              onFailed={(message) => playerFailed(playing, message)}
               onClose={() => {
                 setPlaying(null);
                 void account.sync();
@@ -728,10 +765,8 @@ export default function App() {
               key={`${playing.videoId}|${playing.url}`}
               playing={playing}
               onNext={(episode) => void playNext(playing, episode)}
-              onStarted={() => sourceHistory.mark(playing.meta.type, playing.meta.id, playing.videoId, playing.stream, "played")}
-              onFailed={(message) =>
-                sourceHistory.mark(playing.meta.type, playing.meta.id, playing.videoId, playing.stream, "failed", message)
-              }
+              onStarted={() => playerStarted(playing)}
+              onFailed={(message) => playerFailed(playing, message)}
               onEmbedded={(time, subtitles) => setPlaying({ ...playing, embedded: true, resume: time, embeddedSubtitlesAuto: subtitles })}
               onClose={() => {
                 setPlaying(null);
@@ -746,6 +781,19 @@ export default function App() {
       <UpdateNotice />
       {!profileState.chosen && (
         <ProfilePicker onManage={() => openSettings("profiles")} />
+      )}
+      {guide.status === "active" && profileState.chosen && !playing && !preparing && (
+        <GettingStarted
+          onAddons={() => {
+            pauseGuide();
+            section("addons");
+          }}
+          onAccount={() => {
+            pauseGuide();
+            openSettings("account");
+          }}
+          onDemo={playDemo}
+        />
       )}
       {pinGate.element}
       {preparing && !playing && (

@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { installGlobalErrorLogging, log } from "./lib/log";
 import { getStorageStatus, initStorage } from "./lib/storage";
+import { onboarding } from "./lib/onboarding";
 import "./styles.css";
 
 const client = new QueryClient({
@@ -20,6 +21,7 @@ const client = new QueryClient({
 async function start() {
   installGlobalErrorLogging();
   await initStorage();
+  onboarding.init();
   const status = getStorageStatus();
   log.info(`interface ${__APP_VERSION__} started`, { storage: status.backend, migrated: status.migrated, error: status.error });
   const { default: App } = await import("./App");
