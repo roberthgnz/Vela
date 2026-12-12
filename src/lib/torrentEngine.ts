@@ -67,7 +67,7 @@ type Prepared = { base: string; fileIdx: number; fileName: string; files: { name
 export async function prepareVelaTorrent(
   stream: Pick<ResolvedStream, "infoHash" | "fileIdx" | "sources">,
   episode?: Pick<Episode, "season" | "episode">,
-): Promise<{ url: string; fileIdx: number; fileName: string; subtitles: Subtitle[] }> {
+): Promise<{ url: string; fileIdx: number; fileName: string; fileSize?: number; subtitles: Subtitle[] }> {
   if (!velaEngineAvailable) throw new Error(t("torrent.engine.desktopOnly"));
   const prepared = await invoke<Prepared>("torrent_prepare", {
     infoHash: stream.infoHash!.toLowerCase(),
@@ -83,7 +83,13 @@ export async function prepareVelaTorrent(
     const code = /\.([a-z]{2,3}(?:-[a-z]{2})?)\.(?:srt|vtt)$/i.exec(item.name)?.[1];
     return [{ id: `torrent:${index}`, lang: code || item.name, url: `${prepared.base}/${index}` }];
   });
-  return { url: `${prepared.base}/${prepared.fileIdx}`, fileIdx: prepared.fileIdx, fileName: prepared.fileName, subtitles };
+  return {
+    url: `${prepared.base}/${prepared.fileIdx}`,
+    fileIdx: prepared.fileIdx,
+    fileName: prepared.fileName,
+    fileSize: prepared.files[prepared.fileIdx]?.length,
+    subtitles,
+  };
 }
 
 /** Swarm state in the same shape as Stremio's server reports it. */

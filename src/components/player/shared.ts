@@ -34,6 +34,8 @@ export type Playing = {
   embeddedSubtitlesAuto?: boolean;
   /** The file on disk, for downloads (mpv opens it directly). */
   filePath?: string;
+  /** This session was launched from the first-run guide; only playback events count as evidence. */
+  guidedDemo?: boolean;
 };
 
 /** Audio or subtitle choice offered to the user. */

@@ -241,7 +241,16 @@ export function suggestedProfile(current: TorrentProfile | undefined, rate: numb
   return rate > torrentProfiles[current].values.btDownloadSpeedHardLimit ? "fast" : undefined;
 }
 
-export type TorrentStats = { peers: number; found: number; unchoked: number; speed: number; downloaded: number; searching: boolean };
+export type TorrentStats = {
+  peers: number;
+  found: number;
+  unchoked: number;
+  speed: number;
+  downloaded: number;
+  searching: boolean;
+  /** Vela's engine: bytes downloaded without a gap past what the player has read. */
+  ahead?: number;
+};
 
 /**
  * Swarm state of a torrent the server is streaming (`/{infoHash}/stats.json`, checked with server 4.22.3).

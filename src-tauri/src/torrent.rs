@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
@@ -75,17 +76,19 @@ fn request_window(piece: u64) -> usize {
 /// configurable). Past it, pieces are downloaded from the start of the file.
 const STREAM_WINDOW: u64 = 32 * 1024 * 1024;
 /// At most this many extra windows are kept ahead of a reader (see `windows_ahead`). Each is a
-/// librqbit stream holding one of the `BLOCKING_SLOTS` while the response lasts, slots that the
+/// librqbit stream holding one of the `BLOCKING_SLOTS` while the file is followed, slots that the
 /// peers also need to write what they send. With `PEER_LIMIT` peers it is exactly what 4 MiB
-/// pieces need (8 per window, 40 pieces in 5 windows) and costs 5 slots per response. Bigger
-/// pieces stop at 160 MiB of priority (10 pieces of 16 MiB) and the remaining peers go on in the
-/// file's order, which after a seek is its start; raising it is the thing to measure on a torrent
-/// with big pieces.
+/// pieces need (8 per window, 40 pieces in 5 windows) and costs 5 slots per file played (see
+/// `Follow`). Bigger pieces stop at 160 MiB of priority (10 pieces of 16 MiB) and the remaining
+/// peers go on in the file's order, which after a seek is its start; raising it is the thing to
+/// measure on a torrent with big pieces.
 const MAX_WINDOWS_AHEAD: u64 = 4;
-/// The extra windows move with the reader every this many bytes...
-const AHEAD_STEP: u64 = 4 * 1024 * 1024;
-/// ...or this often, so that a reader waiting for its piece follows the swarm as it grows.
-const AHEAD_RECHECK: Duration = Duration::from_secs(2);
+/// How often the windows of a followed file move to what is still missing ahead of the player,
+/// so that a reader waiting for its piece follows the swarm as it grows and the windows keep up
+/// with the download. A window that fills up before the next look sends the peers to the start
+/// of the file meanwhile: on loopback at 16-30 MiB/s, 2 s cost 16 pieces of 1 MiB there each
+/// time; at this pace it takes more than 64 MiB/s.
+const AHEAD_RECHECK: Duration = Duration::from_millis(500);
 /// The head of the file is fetched as soon as the torrent opens, before the player asks for it.
 const WARM_HEAD: u64 = 8 * 1024 * 1024;
 /// MKV indexes (Cues) usually sit at the end and are read on the first seek.
@@ -145,7 +148,35 @@ struct Running {
     /// one runs does not start another. Entries leave when the warm-up ends, so a torrent that
     /// was deleted and opened again is warmed again.
     warming: Arc<Mutex<HashSet<(Id20, usize)>>>,
+    /// Files being played (see `Follow`).
+    following: Following,
+    /// Numbers the responses that take over a `Follow`.
+    tickets: AtomicU64,
     tuning: Tuning,
+}
+
+/// The files being played, by torrent and file index.
+type Following = Arc<Mutex<HashMap<(Id20, usize), Arc<Follow>>>>;
+
+/// A file the player reads, and a task that keeps librqbit's priority on what is still missing
+/// ahead of it (`window_starts`), whatever the player does. librqbit only prioritises
+/// `STREAM_WINDOW` past an open stream and sends the other peers to the start of the file. A
+/// player that pauses, or whose buffer is full, stops reading or closes its request: its window
+/// filled up in seconds and the rest of the download went to the start of the file, behind the
+/// player after a seek or a resume, so a pause gave no more than ~30 s of video ahead. The
+/// windows here start where the downloaded run past the player ends and move on as it grows,
+/// with or without an open request, until the torrent is removed.
+struct Follow {
+    torrent: ManagedTorrentHandle,
+    /// The next byte the player reads, as the latest response that drives the windows reports it.
+    position: AtomicU64,
+    /// That response's ticket: an older one (cancelled by a seek) moves nothing.
+    driver: AtomicU64,
+    /// The first byte past `position` that is not downloaded, as last seen.
+    frontier: AtomicU64,
+    /// Wakes the task when a response takes over (a seek), so the windows leave the old position
+    /// at once instead of sharing librqbit's priority with the new one.
+    moved: tokio::sync::Notify,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -172,6 +203,9 @@ pub struct Stats {
     pub speed: u64,
     pub downloaded: u64,
     pub searching: bool,
+    /// Bytes downloaded without a gap past what the player has read in the file it plays (see
+    /// `Follow`); 0 before it reads.
+    pub ahead: u64,
 }
 
 fn extension(name: &str) -> String {
@@ -312,6 +346,47 @@ fn windows_ahead(peers: u64, piece: u64, remaining: u64) -> usize {
     wanted.min(fit).min(MAX_WINDOWS_AHEAD) as usize
 }
 
+/// The first byte at or after `position` of a file that is not downloaded yet: where its reader
+/// will wait next. The file starts `offset` bytes into the torrent and is `length` long; `have`
+/// says whether a piece of the torrent (by index) is downloaded. `length` when everything from
+/// `position` to the end is.
+fn frontier(
+    position: u64,
+    offset: u64,
+    length: u64,
+    piece: u64,
+    have: impl Fn(u64) -> bool,
+) -> u64 {
+    if piece == 0 {
+        return position.min(length);
+    }
+    let mut at = position;
+    while at < length {
+        let index = (offset + at) / piece;
+        if !have(index) {
+            return at;
+        }
+        at = (index + 1) * piece - offset;
+    }
+    length
+}
+
+/// Where a followed file's windows go (see `Follow`): one after another from `frontier`, the
+/// first byte the player still needs. One takes over from the reader's own window, which holds
+/// nothing to download once complete (librqbit then sends the peers to the start of the file,
+/// pieces behind the player after a seek or a resume), and `windows_ahead` adds the ones the
+/// peers need. While the reader waits, `frontier` is its position and the first duplicates its
+/// window. None once everything up to the end is downloaded.
+fn window_starts(frontier: u64, length: u64, peers: u64, piece: u64) -> Vec<u64> {
+    if frontier >= length {
+        return Vec::new();
+    }
+    let count = 1 + windows_ahead(peers, piece, length - frontier) as u64;
+    (0..count)
+        .map(|window| frontier + window * STREAM_WINDOW)
+        .collect()
+}
+
 fn piece_length(torrent: &ManagedTorrent) -> u64 {
     torrent
         .with_metadata(|metadata| metadata.lengths().default_piece_length() as u64)
@@ -408,6 +483,75 @@ fn warm(
         };
         let _ = tokio::time::timeout(Duration::from_secs(180), work).await;
     });
+}
+
+/// Keeps the windows of a followed file (see `Follow`) on what is still missing ahead of the
+/// player, every `AHEAD_RECHECK` and whenever a response takes over, until the torrent is
+/// removed or replaced by a new copy. Leaves `following` when it ends.
+async fn follow_file(
+    session: Arc<Session>,
+    following: Following,
+    id: Id20,
+    index: usize,
+    follow: Arc<Follow>,
+) {
+    let torrent = follow.torrent.clone();
+    let api = librqbit::Api::new(session.clone(), None);
+    let file = torrent
+        .with_metadata(|metadata| {
+            metadata
+                .file_infos
+                .get(index)
+                .map(|file| (file.offset_in_torrent, file.len))
+        })
+        .ok()
+        .flatten();
+    // Never read: librqbit prioritises the pieces ahead of each one.
+    let mut windows = Vec::new();
+    if let Some((offset, length)) = file {
+        loop {
+            // Removed (released, pruned), or deleted and opened again: that copy has its own.
+            match session.get(TorrentIdOrHash::Hash(id)) {
+                Some(current) if Arc::ptr_eq(&current, &torrent) => {}
+                _ => break,
+            }
+            let piece = piece_length(&torrent);
+            let position = follow.position.load(Ordering::Relaxed);
+            // The pieces downloaded so far; unavailable while the torrent is paused.
+            match api.api_dump_haves(TorrentIdOrHash::Hash(id)) {
+                Ok((have, _)) => {
+                    let next = frontier(position, offset, length, piece, |index| {
+                        have.get(index as usize).is_some_and(|bit| *bit)
+                    });
+                    follow.frontier.store(next, Ordering::Relaxed);
+                    let starts = window_starts(next, length, live_peers(&torrent), piece);
+                    windows.truncate(starts.len());
+                    while windows.len() < starts.len() {
+                        match torrent.clone().stream(index).await {
+                            Ok(stream) => windows.push(stream),
+                            Err(_) => break,
+                        }
+                    }
+                    for (window, start) in windows.iter_mut().zip(starts) {
+                        let _ = window.seek(std::io::SeekFrom::Start(start)).await;
+                    }
+                }
+                Err(_) => windows.clear(),
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(AHEAD_RECHECK) => {}
+                _ = follow.moved.notified() => {}
+            }
+        }
+    }
+    drop(windows);
+    let mut following = following.lock().unwrap_or_else(|p| p.into_inner());
+    if following
+        .get(&(id, index))
+        .is_some_and(|current| Arc::ptr_eq(current, &follow))
+    {
+        following.remove(&(id, index));
+    }
 }
 
 /// A magnet link with the addon's trackers (`tracker:` sources; `dht:` ones need nothing).
@@ -591,6 +735,8 @@ impl Running {
             streaming: Mutex::default(),
             generation: Mutex::default(),
             warming: Arc::default(),
+            following: Arc::default(),
+            tickets: AtomicU64::new(0),
             tuning,
         });
         let server = running.clone();
@@ -646,6 +792,51 @@ impl Running {
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(&key);
         });
+    }
+
+    /// Makes a response that reads a file from `start` the one its windows follow (see `Follow`)
+    /// and returns its ticket. Starts following the file if nobody was, or if the follower there
+    /// belongs to a copy of the torrent that was removed.
+    fn follow(
+        &self,
+        id: Id20,
+        torrent: &ManagedTorrentHandle,
+        index: usize,
+        start: u64,
+    ) -> (Arc<Follow>, u64) {
+        let ticket = self.tickets.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut following = self.following.lock().unwrap_or_else(|p| p.into_inner());
+        let current = following
+            .get(&(id, index))
+            .filter(|follow| Arc::ptr_eq(&follow.torrent, torrent))
+            .cloned();
+        let follow = match current {
+            Some(follow) => {
+                follow.position.store(start, Ordering::Relaxed);
+                follow.driver.store(ticket, Ordering::Relaxed);
+                follow.moved.notify_one();
+                follow
+            }
+            None => {
+                let follow = Arc::new(Follow {
+                    torrent: torrent.clone(),
+                    position: AtomicU64::new(start),
+                    driver: AtomicU64::new(ticket),
+                    frontier: AtomicU64::new(start),
+                    moved: tokio::sync::Notify::new(),
+                });
+                following.insert((id, index), follow.clone());
+                tokio::spawn(follow_file(
+                    self.session.clone(),
+                    self.following.clone(),
+                    id,
+                    index,
+                    follow.clone(),
+                ));
+                follow
+            }
+        };
+        (follow, ticket)
     }
 
     /// Removes every torrent but `keep` that nobody is streaming.
@@ -828,6 +1019,22 @@ impl Running {
                 live.download_speed.as_bytes(),
             )
         });
+        // The file of this torrent the player read last.
+        let ahead = self
+            .following
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|((followed, _), follow)| {
+                *followed == id && Arc::ptr_eq(&follow.torrent, &torrent)
+            })
+            .max_by_key(|(_, follow)| follow.driver.load(Ordering::Relaxed))
+            .map_or(0, |(_, follow)| {
+                follow
+                    .frontier
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(follow.position.load(Ordering::Relaxed))
+            });
         Ok(Stats {
             peers,
             found,
@@ -835,6 +1042,7 @@ impl Running {
             speed,
             downloaded: stats.progress_bytes,
             searching: stats.live.is_none() && !stats.finished,
+            ahead,
         })
     }
 
@@ -940,56 +1148,34 @@ impl Running {
             .unwrap_or_else(|p| p.into_inner())
             .entry(hash.clone())
             .or_default() += 1;
+        // The player's reads (and those of external players) ask for the rest of the file; a
+        // probe, the chapters or the index at the end of an MKV ask for a few MiB and leave the
+        // windows where the player has them.
+        let driving = (count > STREAM_WINDOW).then(|| self.follow(id, &torrent, index, start));
         let (mut reader, mut writer) = socket.split();
         let copy = async {
-            let open = || async {
-                torrent
-                    .clone()
-                    .stream(index)
-                    .await
-                    .map_err(std::io::Error::other)
-            };
-            let mut stream = open().await?;
+            let mut stream = torrent
+                .clone()
+                .stream(index)
+                .await
+                .map_err(std::io::Error::other)?;
             stream.seek(std::io::SeekFrom::Start(start)).await?;
-            let piece = piece_length(&torrent);
             let end = start + count;
             let mut position = start;
-            // Extra streams placed one after another past the reader's own window (see
-            // `windows_ahead`); they are never read, only moved along with the reader.
-            let mut ahead = Vec::new();
-            let mut followed: Option<(u64, std::time::Instant)> = None;
             let mut buffer = vec![0u8; COPY_BUFFER];
             while position < end {
-                if followed.is_none_or(|(at, when)| {
-                    position >= at + AHEAD_STEP || when.elapsed() >= AHEAD_RECHECK
-                }) {
-                    let wanted = windows_ahead(live_peers(&torrent), piece, end - position);
-                    ahead.truncate(wanted);
-                    while ahead.len() < wanted {
-                        ahead.push(open().await?);
-                    }
-                    for (window, extra) in ahead.iter_mut().enumerate() {
-                        let at = position + (window as u64 + 1) * STREAM_WINDOW;
-                        extra.seek(std::io::SeekFrom::Start(at)).await?;
-                    }
-                    followed = Some((position, std::time::Instant::now()));
-                }
                 let want = buffer.len().min((end - position) as usize);
-                // Reads are cancel-safe: a piece that is not there yet consumes nothing, so the
-                // wait is cut short to look at the swarm again (a seek waits for its piece while
-                // more peers connect).
-                let read =
-                    match tokio::time::timeout(AHEAD_RECHECK, stream.read(&mut buffer[..want]))
-                        .await
-                    {
-                        Ok(read) => read?,
-                        Err(_) => continue,
-                    };
+                let read = stream.read(&mut buffer[..want]).await?;
                 if read == 0 {
                     break;
                 }
                 writer.write_all(&buffer[..read]).await?;
                 position += read as u64;
+                if let Some((follow, ticket)) = &driving
+                    && follow.driver.load(Ordering::Relaxed) == *ticket
+                {
+                    follow.position.store(position, Ordering::Relaxed);
+                }
             }
             writer.flush().await
         };
@@ -1217,6 +1403,40 @@ mod tests {
         assert_eq!(windows_ahead(5, 0, far), 0);
     }
 
+    #[test]
+    fn finds_the_first_missing_byte_past_the_reader() {
+        fn have(missing: &'static [u64]) -> impl Fn(u64) -> bool {
+            move |index| !missing.contains(&index)
+        }
+        // A file 30 bytes into the torrent, 1000 long: pieces 0 to 10 of 100 bytes hold it.
+        // Downloaded run past the reader: up to piece 3, file byte 270.
+        assert_eq!(frontier(50, 30, 1000, 100, have(&[3, 7])), 270);
+        // The reader is in a missing piece: it waits right there.
+        assert_eq!(frontier(280, 30, 1000, 100, have(&[3])), 280);
+        // Everything to the end, the last piece holding bytes of the next file.
+        assert_eq!(frontier(500, 30, 1000, 100, have(&[])), 1000);
+        assert_eq!(frontier(1000, 30, 1000, 100, have(&[])), 1000);
+        // A missing piece behind the reader changes nothing.
+        assert_eq!(frontier(500, 30, 1000, 100, have(&[2])), 1000);
+        assert_eq!(frontier(5, 0, 1000, 0, have(&[])), 5);
+    }
+
+    #[test]
+    fn places_the_windows_where_the_player_will_wait() {
+        const MIB: u64 = 1024 * 1024;
+        let far = 10_000 * MIB;
+        // Few peers for the window: one, at the first missing byte, even past the reader's own.
+        assert_eq!(window_starts(100 * MIB, far, 4, MIB), vec![100 * MIB]);
+        // Plus the ones `windows_ahead` asks for the peers, one after another.
+        assert_eq!(
+            window_starts(100 * MIB, far, 5, 16 * MIB),
+            vec![100 * MIB, 132 * MIB, 164 * MIB]
+        );
+        assert_eq!(window_starts(far - MIB, far, 5, 16 * MIB), vec![far - MIB]);
+        // Downloaded to the end: nothing to prioritise.
+        assert!(window_starts(far, far, 40, MIB).is_empty());
+    }
+
     /// Sends one request to the engine's server and reads the answer: (status line, headers,
     /// body). `keep` limits how long the body is read; the connection is then dropped.
     async fn fetch(
@@ -1353,6 +1573,326 @@ mod tests {
             "the abandoned response still holds the torrent"
         );
         running.session.stop().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Waits up to `limit` for `done`.
+    async fn eventually(limit: Duration, done: impl Fn() -> bool) -> bool {
+        let deadline = tokio::time::Instant::now() + limit;
+        while !done() {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        true
+    }
+
+    /// A player's request drives the windows of its file: they go to the first missing byte past
+    /// what it read and stay there while the player sits on its request without reading (a
+    /// pause), move at once to a newer request (a seek), and leave with the torrent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn keeps_the_windows_on_what_the_player_needs_next() {
+        use librqbit::{CreateTorrentOptions, create_torrent, spawn_utils::BlockingSpawner};
+        use tokio::io::AsyncWriteExt;
+        let root = std::env::temp_dir().join(format!(
+            "vela-follow-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        const MIB: u64 = 1024 * 1024;
+        const PIECE: u64 = 256 * 1024;
+        // Longer than a window, so that reading it to the end drives the windows.
+        let size = STREAM_WINDOW + 2 * MIB;
+        let content: Vec<u8> = (0..size).map(|i| (i * 7 % 251) as u8).collect();
+        let path = data.join("video.mkv");
+        std::fs::write(&path, &content).unwrap();
+        let created = create_torrent(
+            &path,
+            CreateTorrentOptions {
+                piece_length: Some(PIECE as u32),
+                ..Default::default()
+            },
+            &BlockingSpawner::new(2),
+        )
+        .await
+        .unwrap();
+        // Everything from 30 MiB on is damaged on disk: missing, and nobody has it.
+        let missing = 30 * MIB;
+        let mut damaged = content.clone();
+        damaged[missing as usize..].fill(0);
+        std::fs::write(&path, &damaged).unwrap();
+
+        let session = Session::new_with_opts(
+            root.join("cache"),
+            SessionOptions {
+                dht: None,
+                disable_trackers: true,
+                disable_local_service_discovery: true,
+                fastresume: false,
+                persistence: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let torrent = session
+            .add_torrent(
+                AddTorrent::from_bytes(created.as_bytes().unwrap()),
+                Some(AddTorrentOptions {
+                    output_folder: Some(data.to_string_lossy().into_owned()),
+                    overwrite: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .into_handle()
+            .unwrap();
+        torrent.wait_until_initialized().await.unwrap();
+        let running = Running::serve(session, root.join("cache"), Tuning::default())
+            .await
+            .unwrap();
+        let id = created.info_hash();
+        let hash = id.as_string();
+        let followed = || running.following.lock().unwrap().get(&(id, 0)).cloned();
+        let request = |range: String| {
+            format!(
+                "GET /{}/{hash}/0 HTTP/1.1\r\nHost: x\r\nRange: {range}\r\n\r\n",
+                running.token
+            )
+        };
+        let quick = Duration::from_secs(10);
+
+        // A probe reads a few bytes and drives nothing.
+        let (_, _, body) = fetch(running.port, &request("bytes=0-1023".into()), quick).await;
+        assert_eq!(body, &content[..1024]);
+        assert!(followed().is_none());
+
+        // The player asks for the whole file and then stops reading, holding the request.
+        let mut player = TcpStream::connect(("127.0.0.1", running.port))
+            .await
+            .unwrap();
+        player
+            .write_all(request("bytes=0-".into()).as_bytes())
+            .await
+            .unwrap();
+        assert!(
+            eventually(quick, || followed().is_some_and(|follow| {
+                follow.frontier.load(Ordering::Relaxed) == missing
+            }))
+            .await,
+            "the windows did not reach the first missing byte"
+        );
+        let follow = followed().unwrap();
+        let read = follow.position.load(Ordering::Relaxed);
+        assert!(read <= missing, "{read}");
+        assert_eq!(running.stats(&hash).unwrap().ahead, missing - read);
+
+        // A seek into the missing part takes over at once, and the old request moves nothing.
+        let seek = missing + 3 * MIB / 2;
+        let torrent = running.session.get(TorrentIdOrHash::Hash(id)).unwrap();
+        let (_, ticket) = running.follow(id, &torrent, 0, seek);
+        assert!(
+            eventually(Duration::from_secs(1), || {
+                follow.frontier.load(Ordering::Relaxed) == seek
+            })
+            .await,
+            "the windows stayed at the old position"
+        );
+        assert_eq!(follow.driver.load(Ordering::Relaxed), ticket);
+        assert_eq!(running.stats(&hash).unwrap().ahead, 0);
+
+        // The player leaves; the windows stay until the torrent goes, and then leave with it.
+        drop(player);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(followed().is_some());
+        running
+            .session
+            .delete(TorrentIdOrHash::Hash(id), false)
+            .await
+            .unwrap();
+        assert!(
+            eventually(quick, || followed().is_none()).await,
+            "the windows outlived the torrent"
+        );
+        running.session.stop().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Against a seeder on loopback that sends 16 MiB/s: a player resumes in the middle of the
+    /// file and stops reading at once, as when paused. librqbit fills the window of its request
+    /// in two seconds; what comes next must go on ahead of the player, not to the start of the
+    /// file (where librqbit sends the peers once the windows are complete).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn goes_on_downloading_ahead_of_a_paused_player() {
+        use librqbit::limits::LimitsConfig;
+        use librqbit::{CreateTorrentOptions, create_torrent, spawn_utils::BlockingSpawner};
+        use tokio::io::AsyncWriteExt;
+        const MIB: u64 = 1024 * 1024;
+        const PIECE: u64 = MIB;
+        const SIZE: u64 = 128 * MIB;
+        let root = std::env::temp_dir().join(format!(
+            "vela-ahead-{}-{}",
+            std::process::id(),
+            crate::clock::now().as_millis()
+        ));
+        let data = root.join("seed");
+        std::fs::create_dir_all(&data).unwrap();
+        let content: Vec<u8> = (0..SIZE)
+            .map(|i| ((i * 7 + i / PIECE) % 251) as u8)
+            .collect();
+        let file = data.join("synthetic.mkv");
+        std::fs::write(&file, &content).unwrap();
+        let created = create_torrent(
+            &file,
+            CreateTorrentOptions {
+                piece_length: Some(PIECE as u32),
+                ..Default::default()
+            },
+            &BlockingSpawner::new(2),
+        )
+        .await
+        .unwrap();
+        let options = || SessionOptions {
+            dht: None,
+            disable_trackers: true,
+            disable_local_service_discovery: true,
+            fastresume: false,
+            persistence: None,
+            ..Default::default()
+        };
+        let seed = Session::new_with_opts(
+            data.clone(),
+            SessionOptions {
+                listen: Some(ListenerOptions {
+                    listen_addr: "127.0.0.1:0".parse().unwrap(),
+                    enable_upnp_port_forwarding: false,
+                    ..Default::default()
+                }),
+                ratelimits: LimitsConfig {
+                    upload_bps: std::num::NonZeroU32::new(16 * MIB as u32),
+                    download_bps: None,
+                },
+                ..options()
+            },
+        )
+        .await
+        .unwrap();
+        seed.add_torrent(
+            AddTorrent::from_bytes(created.as_bytes().unwrap()),
+            Some(AddTorrentOptions {
+                output_folder: Some(data.to_string_lossy().into_owned()),
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+        .into_handle()
+        .unwrap()
+        .wait_until_completed()
+        .await
+        .unwrap();
+        let folder = root.join("player");
+        let session = Session::new_with_opts(folder.clone(), options())
+            .await
+            .unwrap();
+        session
+            .add_torrent(
+                AddTorrent::from_bytes(created.as_bytes().unwrap()),
+                Some(AddTorrentOptions {
+                    initial_peers: Some(vec![seed.listen_addr().unwrap()]),
+                    peer_opts: Some(PeerConnectionOptions {
+                        max_request_window: Some(request_window(PIECE)),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap()
+            .into_handle()
+            .unwrap()
+            .wait_until_initialized()
+            .await
+            .unwrap();
+        let running = Running::serve(session, folder, Tuning::default())
+            .await
+            .unwrap();
+        let id = created.info_hash();
+        let hash = id.as_string();
+        let api = librqbit::Api::new(running.session.clone(), None);
+        let pieces = || -> Vec<bool> {
+            let (have, _) = api.api_dump_haves(TorrentIdOrHash::Hash(id)).unwrap();
+            (0..SIZE / PIECE)
+                .map(|piece| have.get(piece as usize).is_some_and(|bit| *bit))
+                .collect()
+        };
+
+        let resume = 64 * MIB;
+        let mut player = TcpStream::connect(("127.0.0.1", running.port))
+            .await
+            .unwrap();
+        player
+            .write_all(
+                format!(
+                    "GET /{}/{hash}/0 HTTP/1.1\r\nHost: x\r\nRange: bytes={resume}-\r\n\r\n",
+                    running.token
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        // The torrent started downloading when it was added, from the start of the file: only
+        // what comes after the request counts.
+        let before = pieces();
+        let downloaded = running.stats(&hash).unwrap().downloaded;
+        // The request's window and 24 MiB more, well past what the socket buffers hold.
+        let enough = downloaded + STREAM_WINDOW + 24 * MIB;
+        assert!(
+            eventually(Duration::from_secs(60), || {
+                running
+                    .stats(&hash)
+                    .is_ok_and(|stats| stats.downloaded >= enough)
+            })
+            .await,
+            "the seeder did not deliver {enough} bytes"
+        );
+        let after = pieces();
+        let count = |from: u64, to: u64| {
+            (from / PIECE..to / PIECE)
+                .filter(|piece| after[*piece as usize] && !before[*piece as usize])
+                .count()
+        };
+        let window_end = resume + STREAM_WINDOW + 8 * MIB;
+        let past_window = count(window_end, SIZE);
+        let start_of_file = count(0, resume);
+        println!("past the window: {past_window} pieces, start of the file: {start_of_file}");
+        assert!(
+            past_window >= 12 && start_of_file <= 4,
+            "after the window: {past_window} pieces ahead of the player, {start_of_file} at the start of the file"
+        );
+        // What the interface shows as preloaded goes past a single window too (it is measured
+        // every `AHEAD_RECHECK`).
+        assert!(
+            eventually(Duration::from_secs(5), || {
+                running
+                    .stats(&hash)
+                    .is_ok_and(|stats| stats.ahead >= STREAM_WINDOW + 4 * MIB)
+            })
+            .await,
+            "ahead: {}",
+            running.stats(&hash).unwrap().ahead
+        );
+        drop(player);
+        running.session.stop().await;
+        seed.stop().await;
         let _ = std::fs::remove_dir_all(root);
     }
 

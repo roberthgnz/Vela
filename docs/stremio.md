@@ -398,6 +398,16 @@ frente a respuestas de instalaciones antiguas. Esto no valida las fuentes del
 addon ni la reproducción. Las pruebas y los recorridos nativos pendientes están
 registrados en la matriz.
 
+El tercer bloque añade una guía de primer arranque, opcional y retomable desde
+Ajustes › Acerca de. Detecta instalaciones nuevas antes de cargar los stores,
+reutiliza las pantallas de cuenta/addons y el reproductor, y separa el inicio de
+la demo de la confirmación manual de imagen y sonido. Se corrigieron las
+preparaciones que cruzaban un cambio de perfil y el respaldo de preferencias
+todavía implícitas en una instalación nueva. La pantalla inicial se observó en
+Tauri; un aviso de firewall impidió completar el recorrido. La matriz registra
+esa comprobación parcial, los límites y el fallo intermitente de temporada TCP
+que no se reprodujo en las repeticiones posteriores.
+
 1. Rendimiento en enjambres públicos con piezas grandes, peers lentos, NAT y saltos: el benchmark de 4 MiB es local. Dune no se ha probado porque el usuario ya no tiene su magnet.
    - El primer sprint añadió una prueba pública con Sintel (piezas de 128 KiB): primer byte en 2 s y archivo completo. El salto posterior leyó datos ya descargados. Los detalles están en la matriz; siguen pendientes las piezas grandes en Internet y los saltos a piezas ausentes.
 2. Temporada completa de un enjambre público: el motor de Vela se ha validado con tres MP4 sintéticos por TCP y comprobación íntegra de bytes. Falta repetir reproducción y siguiente episodio en la interfaz con ese enjambre y con Stremio Service.
